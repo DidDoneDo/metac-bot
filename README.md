@@ -1,3 +1,48 @@
+# Superforecaster pipeline (this fork)
+
+This fork replaces the template's single forecasting prompt with an 11-step process, run by one
+Claude model through OpenRouter (default `anthropic/claude-opus-5.5`), with one forecast per question.
+No other models are used, and nothing is averaged.
+The logic lives in `scenario_pipeline.py`; `main.py` calls it for binary, multiple choice,
+numeric, discrete and date questions.
+
+| Step | What happens | Web search |
+|------|--------------|-----------|
+| 1 | Collect all question information from Metaculus (code) | – |
+| 2 | Analyse resolution criteria (ambiguity weights, edge cases) | – |
+| 3 | Outline MECE scenarios (max 6) | – |
+| 4 | Base rate per scenario from historical reference classes only; partition sums to 100% | up to 10 |
+| 5 | Indicators and key drivers per scenario, plus planned search queries | – |
+| 6 | Search the web for current evidence on each scenario | up to 20 |
+| 7 | Bayesian update of each scenario with likelihood ratios | – |
+| 8 | Consolidate scenarios into a forecast (partition check, normalization) | – |
+| 9 | Devil's advocate against yourself, revised estimates | – |
+| 10 | Compare with similar questions on Metaculus, Good Judgment, Polymarket, Kalshi, Manifold | up to 6 |
+| 11 | Final forecast in the format Metaculus needs | – |
+
+The whole step-by-step transcript is posted as the bot's private comment on each question.
+
+**Setup:** set `METACULUS_TOKEN` and `OPENROUTER_API_KEY` (GitHub secrets, or `.env` locally).
+Search uses OpenRouter's `openrouter:web_search` server tool, which runs inside the request,
+so no other search key is needed. Search cost is billed to your OpenRouter credits.
+
+**Optional settings** (environment variables):
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `BOT_CLAUDE_MODEL` | `anthropic/claude-opus-5.5` | OpenRouter model for every step and for parsing the final answer |
+| `BOT_CLAUDE_EFFORT` | `high` | OpenRouter reasoning effort: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` |
+| `BOT_CLAUDE_MAX_TOKENS` | `64000` | Max output tokens per step (thinking takes ~80% of this at `high`) |
+| `BOT_SEARCHES_BASE_RATES` / `_EVIDENCE` / `_PLATFORMS` | `10` / `20` / `6` | Max web searches in steps 4 / 6 / 10 |
+| `BOT_WEB_SEARCH_ENGINE` | `auto` | `auto` (Claude's native search), `native`, `exa`, `parallel`, `perplexity`, `firecrawl` |
+| `BOT_WEB_SEARCH_MAX_RESULTS` | `8` | Results per search |
+
+**Cost:** each question takes 11 Claude calls with a growing context plus up to 36 web searches.
+Run `uv run python main.py --mode test_questions` first and check the cost per question on your
+OpenRouter activity page before turning on the 20-minute schedule.
+
+---
+
 # Simple Metaculus forecasting bot
 This repository contains a simple bot meant to get you started with creating your own bot for the AI Forecasting Tournament. Go to https://www.metaculus.com/futureeval/participate/ for more info and tournament rules (and then go to the  "Getting Started" section of our [resources](https://www.metaculus.com/notebooks/38928/ai-benchmark-resources/#want-to-join-the-ai-forecasting-benchmark) page).
 

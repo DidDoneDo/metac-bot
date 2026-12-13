@@ -41,6 +41,12 @@ from forecasting_tools import (
     structure_output,
 )
 from integrations.keenable_searcher import KeenableSearcher
+from scenario_pipeline import (
+    CLAUDE_MODEL,
+    PipelineResult,
+    ScenarioPipeline,
+    build_question_dossier,
+)
 
 dotenv.load_dotenv()
 logger = logging.getLogger(__name__)
@@ -125,46 +131,41 @@ class FallTemplateBot2026(ForecastBot):
         1  # Set this to whatever works for your search-provider/ai-model rate limits
     )
     _concurrency_limiter = asyncio.Semaphore(_max_concurrent_questions)
-    _structure_output_validation_samples = 2
+    _structure_output_validation_samples = 1  # one Claude call to parse the final answer
 
     ##################################### RESEARCH #####################################
 
     async def run_research(self, question: MetaculusQuestion) -> str:
+        # Research happens inside the scenario pipeline (steps 4, 6 and 10 use
+        # Claude's web search), so the framework's separate research step is a no-op.
+        return "Research is done inside the scenario pipeline (see the steps below)."
+
+    ##################################### SCENARIO PIPELINE #####################################
+
+    async def _run_pipeline(
+        self,
+        question: MetaculusQuestion,
+        positive_outcome: str,
+        scenario_label_instruction: str,
+        consolidation_instruction: str,
+        final_format_instruction: str,
+        extra_dossier_lines: list[str] | None = None,
+    ) -> PipelineResult:
+        extra = list(extra_dossier_lines or [])
+        disclaimer = self._get_conditional_disclaimer_if_necessary(question)
+        if disclaimer:
+            extra.append(f"Conditional question note: {disclaimer}")
+        dossier = build_question_dossier(question, extra)
         async with self._concurrency_limiter:
-            research = ""
-            researcher = self.get_llm("researcher")
-
-            prompt = self._get_research_prompt(question, researcher)
-
-            if isinstance(researcher, GeneralLlm):
-                research = await researcher.invoke(prompt)
-            elif (
-                researcher == "asknews/news-summaries"
-                or researcher == "asknews/deep-research/low-depth"
-                or researcher == "asknews/deep-research/medium-depth"
-                or researcher == "asknews/deep-research/high-depth"
-            ):
-                research = await AskNewsSearcher().call_preconfigured_version(
-                    researcher, prompt
-                )
-            elif researcher.startswith("smart-searcher"):
-                model_name = researcher.removeprefix("smart-searcher/")
-                searcher = SmartSearcher(
-                    model=model_name,
-                    temperature=0,
-                    num_searches_to_run=2,
-                    num_sites_per_search=10,
-                    use_advanced_filters=False,
-                )
-                research = await searcher.invoke(prompt)
-            elif researcher == "keenable":
-                research = await KeenableSearcher().invoke(question.question_text)
-            elif not researcher or researcher == "None" or researcher == "no_research":
-                research = ""
-            else:
-                research = await self.get_llm("researcher", "llm").invoke(prompt)
-            logger.info(f"Found Research for URL {question.page_url}:\n{research}")
-            return research
+            result = await ScenarioPipeline().run(
+                dossier=dossier,
+                positive_outcome=positive_outcome,
+                scenario_label_instruction=scenario_label_instruction,
+                consolidation_instruction=consolidation_instruction,
+                final_format_instruction=final_format_instruction,
+            )
+        logger.info(f"Pipeline finished for URL {question.page_url}")
+        return result
 
     @staticmethod
     def _get_research_prompt(
@@ -196,42 +197,16 @@ class FallTemplateBot2026(ForecastBot):
     async def _run_forecast_on_binary(
         self, question: BinaryQuestion, research: str
     ) -> ReasonedPrediction[float]:
-        prompt = clean_indents(
-            f"""
-            You are a professional forecaster interviewing for a job.
-
-            Your interview question is:
-            {question.question_text}
-
-            Question background:
-            {question.background_info}
-
-
-            This question's outcome will be determined by the specific criteria below. These criteria have not yet been satisfied:
-            {question.resolution_criteria}
-
-            {question.fine_print}
-
-
-            Your research assistant says:
-            {research}
-
-            Today is {datetime.now().strftime("%Y-%m-%d")}.
-
-            Before answering you write:
-            (a) The time left until the outcome to the question is known.
-            (b) The status quo outcome if nothing changed.
-            (c) A brief description of a scenario that results in a No outcome.
-            (d) A brief description of a scenario that results in a Yes outcome.
-
-            You write your rationale remembering that good forecasters put extra weight on the status quo outcome since the world changes slowly most of the time.
-            {self._get_conditional_disclaimer_if_necessary(question)}
-
-            The last thing you write is your final answer as: "Probability: ZZ%", 0-100
-            """
+        result = await self._run_pipeline(
+            question,
+            positive_outcome="YES",
+            scenario_label_instruction="Label each scenario YES or NO: the outcome it leads to under the resolution criteria.",
+            consolidation_instruction="Compute P(YES) = sum of the YES scenarios and P(NO) = sum of the NO scenarios from the normalized table. P(YES) + P(NO) must equal 100%; if not, find and fix the error. State the consolidated P(YES).",
+            final_format_instruction='The last thing you write is your final answer as: "Probability: ZZ%", 0-100',
         )
-
-        return await self._binary_prompt_to_forecast(question, prompt)
+        return await self._binary_reasoning_to_forecast(
+            question, result.final_text, result.as_markdown()
+        )
 
     async def _binary_prompt_to_forecast(
         self,
@@ -239,6 +214,11 @@ class FallTemplateBot2026(ForecastBot):
         prompt: str,
     ) -> ReasonedPrediction[float]:
         reasoning = await self.get_llm("default", "llm").invoke(prompt)
+        return await self._binary_reasoning_to_forecast(question, reasoning, reasoning)
+
+    async def _binary_reasoning_to_forecast(
+        self, question: BinaryQuestion, final_text: str, reasoning: str
+    ) -> ReasonedPrediction[float]:
         logger.info(f"Reasoning for URL {question.page_url}: {reasoning}")
         parsing_instructions = clean_indents(
             f"""
@@ -247,7 +227,7 @@ class FallTemplateBot2026(ForecastBot):
             """
         )
         binary_prediction: BinaryPrediction = await structure_output(
-            reasoning,
+            final_text,
             BinaryPrediction,
             model=self.get_llm("parser", "llm"),
             num_validation_samples=self._structure_output_validation_samples,
@@ -265,50 +245,45 @@ class FallTemplateBot2026(ForecastBot):
     async def _run_forecast_on_multiple_choice(
         self, question: MultipleChoiceQuestion, research: str
     ) -> ReasonedPrediction[PredictedOptionList]:
-        prompt = clean_indents(
-            f"""
-            You are a professional forecaster interviewing for a job.
-
-            Your interview question is:
-            {question.question_text}
-
-            The options are: {question.options}
-
-
-            Background:
-            {question.background_info}
-
-            {question.resolution_criteria}
-
-            {question.fine_print}
-
-
-            Your research assistant says:
-            {research}
-
-            Today is {datetime.now().strftime("%Y-%m-%d")}.
-
-            Before answering you write:
-            (a) The time left until the outcome to the question is known.
-            (b) The status quo outcome if nothing changed.
-            (c) A description of a scenario that results in an unexpected outcome.
-
-            {self._get_conditional_disclaimer_if_necessary(question)}
-            You write your rationale remembering that (1) good forecasters put extra weight on the status quo outcome since the world changes slowly most of the time, and (2) good forecasters leave some moderate probability on most options to account for unexpected outcomes.
-
-            The last thing you write is your final probabilities for the N options in this order {question.options} as:
-            Option_A: Probability_A
-            Option_B: Probability_B
-            ...
-            Option_N: Probability_N
-            """
+        result = await self._run_pipeline(
+            question,
+            positive_outcome="each of the options",
+            scenario_label_instruction=(
+                f"Label each scenario with the ONE option it leads to. The options are: {question.options}. "
+                "Every option must be covered. Options without a distinct causal path of their own may share "
+                "one residual scenario; if so, say which options it covers so you can split its probability later."
+            ),
+            consolidation_instruction=(
+                "Compute the probability of each option = the sum of the scenarios that lead to it (split any "
+                "residual scenario across the options it covers, and show how). Leave some probability on every "
+                "option for unexpected outcomes. The option probabilities must sum to 100%."
+            ),
+            final_format_instruction=clean_indents(
+                f"""
+                The last thing you write is your final probabilities for the N options in this order {question.options} as:
+                Option_A: Probability_A
+                Option_B: Probability_B
+                ...
+                Option_N: Probability_N
+                """
+            ),
         )
-        return await self._multiple_choice_prompt_to_forecast(question, prompt)
+        return await self._multiple_choice_reasoning_to_forecast(
+            question, result.final_text, result.as_markdown()
+        )
 
     async def _multiple_choice_prompt_to_forecast(
         self,
         question: MultipleChoiceQuestion,
         prompt: str,
+    ) -> ReasonedPrediction[PredictedOptionList]:
+        reasoning = await self.get_llm("default", "llm").invoke(prompt)
+        return await self._multiple_choice_reasoning_to_forecast(
+            question, reasoning, reasoning
+        )
+
+    async def _multiple_choice_reasoning_to_forecast(
+        self, question: MultipleChoiceQuestion, final_text: str, reasoning: str
     ) -> ReasonedPrediction[PredictedOptionList]:
         parsing_instructions = clean_indents(
             f"""
@@ -320,10 +295,9 @@ class FallTemplateBot2026(ForecastBot):
             {self._create_resolved_question_parsing_message()}
             """
         )
-        reasoning = await self.get_llm("default", "llm").invoke(prompt)
         logger.info(f"Reasoning for URL {question.page_url}: {reasoning}")
         predicted_option_list: PredictedOptionList = await structure_output(
-            text_to_structure=reasoning,
+            text_to_structure=final_text,
             output_type=PredictedOptionList,
             model=self.get_llm("parser", "llm"),
             num_validation_samples=self._structure_output_validation_samples,
@@ -345,58 +319,41 @@ class FallTemplateBot2026(ForecastBot):
         upper_bound_message, lower_bound_message = (
             self._create_upper_and_lower_bound_messages(question)
         )
-        prompt = clean_indents(
-            f"""
-            You are a professional forecaster interviewing for a job.
+        unit = question.unit_of_measure or "the question's units (infer them)"
+        result = await self._run_pipeline(
+            question,
+            positive_outcome="a given value",
+            scenario_label_instruction=f"Label each scenario with the range of values it leads to, in {unit}. Ranges of different scenarios may overlap in value, but the scenarios themselves (causal paths) must not.",
+            consolidation_instruction=(
+                "Treat the forecast as a mixture: each scenario contributes its probability, spread over its value "
+                "range. Derive the 10th, 20th, 40th, 60th, 80th and 90th percentiles of the mixture and show how. "
+                "Good forecasters set wide 90/10 intervals to account for unknown unknowns."
+            ),
+            final_format_instruction=clean_indents(
+                f"""
+                {lower_bound_message}
+                {upper_bound_message}
 
-            Your interview question is:
-            {question.question_text}
+                Formatting Instructions:
+                - Give your answer in these units: {unit} (e.g. whether you write 1,000,000 or 1 million).
+                - Never use scientific notation.
+                - Always start with the smallest number and increase from there. The value for percentile 10 must be less than the value for percentile 20, and so on.
 
-            Background:
-            {question.background_info}
-
-            {question.resolution_criteria}
-
-            {question.fine_print}
-
-            Units for answer: {question.unit_of_measure if question.unit_of_measure else "Not stated (please infer this)"}
-
-            Your research assistant says:
-            {research}
-
-            Today is {datetime.now().strftime("%Y-%m-%d")}.
-
-            {lower_bound_message}
-            {upper_bound_message}
-
-            Formatting Instructions:
-            - Please notice the units requested and give your answer in these units (e.g. whether you represent a number as 1,000,000 or 1 million).
-            - Never use scientific notation.
-            - Always start with a smaller number (more negative if negative) and then increase from there. The value for percentile 10 should always be less than the value for percentile 20, and so on.
-
-            Before answering you write:
-            (a) The time left until the outcome to the question is known.
-            (b) The outcome if nothing changed.
-            (c) The outcome if the current trend continued.
-            (d) The expectations of experts and markets.
-            (e) A brief description of an unexpected scenario that results in a low outcome.
-            (f) A brief description of an unexpected scenario that results in a high outcome.
-
-            {self._get_conditional_disclaimer_if_necessary(question)}
-            You remind yourself that good forecasters are humble and set wide 90/10 confidence intervals to account for unknown unknowns.
-
-            The last thing you write is your final answer as:
-            "
-            Percentile 10: XX (lowest number value)
-            Percentile 20: XX
-            Percentile 40: XX
-            Percentile 60: XX
-            Percentile 80: XX
-            Percentile 90: XX (highest number value)
-            "
-            """
+                The last thing you write is your final answer as:
+                "
+                Percentile 10: XX (lowest number value)
+                Percentile 20: XX
+                Percentile 40: XX
+                Percentile 60: XX
+                Percentile 80: XX
+                Percentile 90: XX (highest number value)
+                "
+                """
+            ),
         )
-        return await self._numeric_prompt_to_forecast(question, prompt)
+        return await self._numeric_reasoning_to_forecast(
+            question, result.final_text, result.as_markdown()
+        )
 
     async def _numeric_prompt_to_forecast(
         self,
@@ -404,6 +361,11 @@ class FallTemplateBot2026(ForecastBot):
         prompt: str,
     ) -> ReasonedPrediction[NumericDistribution]:
         reasoning = await self.get_llm("default", "llm").invoke(prompt)
+        return await self._numeric_reasoning_to_forecast(question, reasoning, reasoning)
+
+    async def _numeric_reasoning_to_forecast(
+        self, question: NumericQuestion, final_text: str, reasoning: str
+    ) -> ReasonedPrediction[NumericDistribution]:
         logger.info(f"Reasoning for URL {question.page_url}: {reasoning}")
         parsing_instructions = clean_indents(
             f"""
@@ -421,7 +383,7 @@ class FallTemplateBot2026(ForecastBot):
             """
         )
         percentile_list: list[Percentile] = await structure_output(
-            reasoning,
+            final_text,
             list[Percentile],
             model=self.get_llm("parser", "llm"),
             additional_instructions=parsing_instructions,
@@ -441,58 +403,39 @@ class FallTemplateBot2026(ForecastBot):
         upper_bound_message, lower_bound_message = (
             self._create_upper_and_lower_bound_messages(question)
         )
-        prompt = clean_indents(
-            f"""
-            You are a professional forecaster interviewing for a job.
+        result = await self._run_pipeline(
+            question,
+            positive_outcome="a given date",
+            scenario_label_instruction="Label each scenario with the range of dates in which it would make the event happen (or 'after the upper bound' if it never happens in range).",
+            consolidation_instruction=(
+                "Treat the forecast as a mixture: each scenario contributes its probability, spread over its date "
+                "range. Derive the 10th, 20th, 40th, 60th, 80th and 90th percentile dates of the mixture and show how. "
+                "Good forecasters set wide 90/10 intervals to account for unknown unknowns."
+            ),
+            final_format_instruction=clean_indents(
+                f"""
+                {lower_bound_message}
+                {upper_bound_message}
 
-            Your interview question is:
-            {question.question_text}
+                Formatting Instructions:
+                - The answer must be expressed as dates in the format YYYY-MM-DD. If hours matter, use YYYY-MM-DDTHH:MM:SSZ (UTC). No other formatting is allowed.
+                - The dates must be in chronological order, starting with the earliest date at percentile 10.
 
-            Background:
-            {question.background_info}
-
-            {question.resolution_criteria}
-
-            {question.fine_print}
-
-            Your research assistant says:
-            {research}
-
-            Today is {datetime.now().strftime("%Y-%m-%d")}.
-
-            {lower_bound_message}
-            {upper_bound_message}
-
-            Formatting Instructions:
-            - This is a date question, and as such, the answer must be expressed in terms of dates.
-            - The dates must be written in the format of YYYY-MM-DD. If hours matter, please append the date with the hour in UTC and military time: YYYY-MM-DDTHH:MM:SSZ. No other formatting is allowed.
-            - Always start with a lower date chronologically and then increase from there.
-            - Do NOT forget this. The dates must be written in chronological order starting at the earliest time at percentile 10 and increasing from there.
-
-            Before answering you write:
-            (a) The time left until the outcome to the question is known.
-            (b) The outcome if nothing changed.
-            (c) The outcome if the current trend continued.
-            (d) The expectations of experts and markets.
-            (e) A brief description of an unexpected scenario that results in a low outcome.
-            (f) A brief description of an unexpected scenario that results in a high outcome.
-
-            {self._get_conditional_disclaimer_if_necessary(question)}
-            You remind yourself that good forecasters are humble and set wide 90/10 confidence intervals to account for unknown unknowns.
-
-            The last thing you write is your final answer as:
-            "
-            Percentile 10: YYYY-MM-DD (oldest date)
-            Percentile 20: YYYY-MM-DD
-            Percentile 40: YYYY-MM-DD
-            Percentile 60: YYYY-MM-DD
-            Percentile 80: YYYY-MM-DD
-            Percentile 90: YYYY-MM-DD (newest date)
-            "
-            """
+                The last thing you write is your final answer as:
+                "
+                Percentile 10: YYYY-MM-DD (oldest date)
+                Percentile 20: YYYY-MM-DD
+                Percentile 40: YYYY-MM-DD
+                Percentile 60: YYYY-MM-DD
+                Percentile 80: YYYY-MM-DD
+                Percentile 90: YYYY-MM-DD (newest date)
+                "
+                """
+            ),
         )
-        forecast = await self._date_prompt_to_forecast(question, prompt)
-        return forecast
+        return await self._date_reasoning_to_forecast(
+            question, result.final_text, result.as_markdown()
+        )
 
     async def _date_prompt_to_forecast(
         self,
@@ -500,6 +443,11 @@ class FallTemplateBot2026(ForecastBot):
         prompt: str,
     ) -> ReasonedPrediction[NumericDistribution]:
         reasoning = await self.get_llm("default", "llm").invoke(prompt)
+        return await self._date_reasoning_to_forecast(question, reasoning, reasoning)
+
+    async def _date_reasoning_to_forecast(
+        self, question: DateQuestion, final_text: str, reasoning: str
+    ) -> ReasonedPrediction[NumericDistribution]:
         logger.info(f"Reasoning for URL {question.page_url}: {reasoning}")
         parsing_instructions = clean_indents(
             f"""
@@ -513,7 +461,7 @@ class FallTemplateBot2026(ForecastBot):
             """
         )
         date_percentile_list: list[DatePercentile] = await structure_output(
-            reasoning,
+            final_text,
             list[DatePercentile],
             model=self.get_llm("parser", "llm"),
             additional_instructions=parsing_instructions,
@@ -707,28 +655,30 @@ if __name__ == "__main__":
     publish_to_metaculus = True
     print_startup_banner(run_mode, will_publish=publish_to_metaculus)
 
-    # Configure the bot. The `llms=` block below is commented out to use
-    # whichever default models forecasting-tools picks based on your env vars;
-    # uncomment and edit to pin specific models.
+    # Configure the bot: Claude only (via OpenRouter), one model, one forecast per question.
+    # The 11-step scenario pipeline (scenario_pipeline.py) produces the forecast;
+    # the same Claude model parses the final answer into Metaculus's format.
+    claude = GeneralLlm(
+        model=f"openrouter/{CLAUDE_MODEL}",
+        temperature=None,
+        timeout=600,
+        allowed_tries=2,
+    )
     template_bot = FallTemplateBot2026(
         research_reports_per_question=1,
-        predictions_per_research_report=5,
+        predictions_per_research_report=1,  # no ensemble: one pipeline run per question
         use_research_summary_to_forecast=False,
+        enable_summarize_research=False,
         publish_reports_to_metaculus=publish_to_metaculus,
         folder_to_save_reports_to=None,
         skip_previously_forecasted_questions=True,
         extra_metadata_in_explanation=True,
-        # llms={
-        #     "default": GeneralLlm(
-        #         model="openrouter/openai/gpt-4o",
-        #         temperature=0.3,
-        #         timeout=40,
-        #         allowed_tries=2,
-        #     ),
-        #     "summarizer": "openai/gpt-4o-mini",
-        #     "researcher": "asknews/news-summaries",
-        #     "parser": "openai/gpt-4o-mini",
-        # },
+        llms={
+            "default": claude,
+            "summarizer": claude,
+            "researcher": "no_research",
+            "parser": claude,
+        },
     )
 
     # Per-mode tournament URL shown in the summary banner footer. These
