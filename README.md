@@ -37,9 +37,16 @@ so no other search key is needed. Search cost is billed to your OpenRouter credi
 | `BOT_WEB_SEARCH_ENGINE` | `auto` | `auto` (Claude's native search), `native`, `exa`, `parallel`, `perplexity`, `firecrawl` |
 | `BOT_WEB_SEARCH_MAX_RESULTS` | `8` | Results per search |
 
-**Cost:** each question takes 11 Claude calls with a growing context plus up to 36 web searches.
-Run `uv run python main.py --mode test_questions` first and check the cost per question on your
-OpenRouter activity page before turning on the 20-minute schedule.
+**Cost:** each question takes 11 Claude calls plus up to 36 web searches. Prompt caching is on,
+so later steps re-read the conversation at a tenth of the input price. The cost of each
+forecast is logged and written at the end of the bot's comment.
+Set `BOT_MAX_COST_PER_QUESTION` (e.g. `5`) to stop a question once it has cost that much.
+
+**Cheap test mode:** `--mode test_questions` (the **Test Bot** workflow) forecasts only 1
+question from the bot-testing-area tournament (a yes/no one if available), with no extended
+thinking, 8 web searches in total and an $0.80 cost cap. It runs the same 11 steps, so it
+shows that everything works for well under $1. Settings: `BOT_TEST_NUM_QUESTIONS` (default 1),
+`BOT_TEST_MAX_COST` (0.80), `BOT_TEST_EFFORT` (none), `BOT_TEST_MAX_TOKENS` (8000).
 
 ---
 

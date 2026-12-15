@@ -47,22 +47,68 @@ logger = logging.getLogger(__name__)
 # OpenRouter model slug. Used for every step and for parsing the final answer.
 CLAUDE_MODEL = os.getenv("BOT_CLAUDE_MODEL", "anthropic/claude-opus-5.5")
 OPENROUTER_BASE_URL = os.getenv("BOT_OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1")
-# OpenRouter reasoning effort: none | minimal | low | medium | high | xhigh | max.
-# The superforecasting method asks for high. "none" turns reasoning off.
-CLAUDE_EFFORT = os.getenv("BOT_CLAUDE_EFFORT", "high")
-# Total output tokens per step. On OpenRouter, Claude's thinking budget is a share of this
-# (80% at "high"), so it must leave room for the written answer.
-CLAUDE_MAX_TOKENS = int(os.getenv("BOT_CLAUDE_MAX_TOKENS", "64000"))
 REQUEST_TIMEOUT_SECONDS = float(os.getenv("BOT_REQUEST_TIMEOUT_SECONDS", "1200"))
-# Search engine for openrouter:web_search: auto (native search for Claude), native, exa,
-# parallel, perplexity, firecrawl.
-WEB_SEARCH_ENGINE = os.getenv("BOT_WEB_SEARCH_ENGINE", "auto")
-WEB_SEARCH_MAX_RESULTS = int(os.getenv("BOT_WEB_SEARCH_MAX_RESULTS", "8"))
 
-# Max web searches per step. Steps 4 + 6 + 10 together give at least 15.
-SEARCHES_BASE_RATES = int(os.getenv("BOT_SEARCHES_BASE_RATES", "10"))
-SEARCHES_EVIDENCE = int(os.getenv("BOT_SEARCHES_EVIDENCE", "20"))
-SEARCHES_PLATFORMS = int(os.getenv("BOT_SEARCHES_PLATFORMS", "6"))
+
+def _optional_float(name: str) -> float | None:
+    val = os.getenv(name)
+    return float(val) if val not in (None, "") else None
+
+
+@dataclass
+class PipelineSettings:
+    """How hard (and how expensively) the pipeline works on one question."""
+
+    model: str = CLAUDE_MODEL
+    # OpenRouter reasoning effort: none | minimal | low | medium | high | xhigh | max.
+    effort: str = "high"
+    # Max output tokens per step. On OpenRouter, Claude's thinking budget is a share of this
+    # (80% at "high"). OpenRouter also needs your balance to cover this many output tokens
+    # before each call starts.
+    max_tokens: int = 64000
+    searches_base_rates: int = 10  # step 4
+    searches_evidence: int = 20  # step 6
+    searches_platforms: int = 6  # step 10
+    # openrouter:web_search engine: auto (Claude's native search), native, exa, parallel, ...
+    search_engine: str = "auto"
+    search_max_results: int = 8
+    # Stop the pipeline (no forecast posted) once the question has cost this much, in USD,
+    # as reported by OpenRouter. None = no cap.
+    max_cost_usd: float | None = None
+    # Prompt caching: later steps re-read the conversation at 0.1x the input price.
+    prompt_caching: bool = True
+
+    @classmethod
+    def from_env(cls) -> "PipelineSettings":
+        """Full-strength settings for tournaments. Each field can be overridden with BOT_*."""
+        return cls(
+            effort=os.getenv("BOT_CLAUDE_EFFORT", "high"),
+            max_tokens=int(os.getenv("BOT_CLAUDE_MAX_TOKENS", "64000")),
+            searches_base_rates=int(os.getenv("BOT_SEARCHES_BASE_RATES", "10")),
+            searches_evidence=int(os.getenv("BOT_SEARCHES_EVIDENCE", "20")),
+            searches_platforms=int(os.getenv("BOT_SEARCHES_PLATFORMS", "6")),
+            search_engine=os.getenv("BOT_WEB_SEARCH_ENGINE", "auto"),
+            search_max_results=int(os.getenv("BOT_WEB_SEARCH_MAX_RESULTS", "8")),
+            max_cost_usd=_optional_float("BOT_MAX_COST_PER_QUESTION"),
+        )
+
+    @classmethod
+    def cheap_test(cls) -> "PipelineSettings":
+        """Same 11 steps, scaled down so one test question costs well under $1."""
+        return cls(
+            effort=os.getenv("BOT_TEST_EFFORT", "none"),
+            max_tokens=int(os.getenv("BOT_TEST_MAX_TOKENS", "8000")),
+            searches_base_rates=2,
+            searches_evidence=4,
+            searches_platforms=2,
+            search_engine=os.getenv("BOT_WEB_SEARCH_ENGINE", "auto"),
+            search_max_results=3,
+            max_cost_usd=float(os.getenv("BOT_TEST_MAX_COST", "0.80")),
+        )
+
+
+class BudgetExceededError(RuntimeError):
+    pass
 
 
 SYSTEM_PROMPT = """\
@@ -339,6 +385,7 @@ class StepResult:
 @dataclass
 class PipelineResult:
     steps: list[StepResult] = field(default_factory=list)
+    cost_usd: float = 0.0
 
     @property
     def final_text(self) -> str:
@@ -351,20 +398,28 @@ class PipelineResult:
             if s.searches:
                 header += f" ({s.searches} web searches)"
             parts.append(f"{header}\n\n{s.text.strip()}")
+        if self.cost_usd:
+            parts.append(f"_OpenRouter cost of this forecast: ${self.cost_usd:.2f}_")
         return "\n\n".join(parts)
 
 
 class ScenarioPipeline:
     """Runs the 11-step process for one question with one Claude model via OpenRouter."""
 
-    def __init__(self, client: AsyncOpenAI | None = None) -> None:
+    def __init__(
+        self,
+        settings: PipelineSettings | None = None,
+        client: AsyncOpenAI | None = None,
+    ) -> None:
+        self.settings = settings or PipelineSettings.from_env()
         self.client = client or AsyncOpenAI(
             base_url=OPENROUTER_BASE_URL,
             api_key=os.getenv("OPENROUTER_API_KEY"),
             timeout=REQUEST_TIMEOUT_SECONDS,
             max_retries=3,
         )
-        self._use_reasoning = CLAUDE_EFFORT.lower() not in ("", "none", "off")
+        self._use_reasoning = self.settings.effort.lower() not in ("", "none", "off")
+        self.cost_usd = 0.0
 
     async def run(
         self,
@@ -394,19 +449,25 @@ class ScenarioPipeline:
              STEP_2_RESOLUTION.format(positive_outcome=positive_outcome), 0),
             (3, "Scenarios",
              STEP_3_SCENARIOS.format(scenario_label_instruction=scenario_label_instruction), 0),
-            (4, "Base rates per scenario", STEP_4_BASE_RATES, SEARCHES_BASE_RATES),
+            (4, "Base rates per scenario", STEP_4_BASE_RATES, self.settings.searches_base_rates),
             (5, "Indicators and key drivers", STEP_5_INDICATORS.format(today=today), 0),
-            (6, "Web search for evidence", STEP_6_SEARCH, SEARCHES_EVIDENCE),
+            (6, "Web search for evidence", STEP_6_SEARCH, self.settings.searches_evidence),
             (7, "Bayesian update per scenario", STEP_7_BAYES, 0),
             (8, "Consolidation",
              STEP_8_CONSOLIDATE.format(consolidation_instruction=consolidation_instruction), 0),
             (9, "Devil's advocate", STEP_9_DEVIL, 0),
-            (10, "Comparison with other platforms", STEP_10_PLATFORMS, SEARCHES_PLATFORMS),
+            (10, "Comparison with other platforms", STEP_10_PLATFORMS, self.settings.searches_platforms),
             (11, "Final forecast",
              STEP_11_FINAL.format(final_format_instruction=final_format_instruction), 0),
         ]
 
         for i, (number, title, prompt, max_searches) in enumerate(steps):
+            cap = self.settings.max_cost_usd
+            if cap is not None and self.cost_usd >= cap:
+                raise BudgetExceededError(
+                    f"Stopped before step {number}: this question already cost "
+                    f"${self.cost_usd:.2f}, cap is ${cap:.2f}. No forecast posted."
+                )
             user_text = (first_message_prefix + prompt) if i == 0 else prompt
             messages.append({"role": "user", "content": user_text})
             text, n_searches = await self._run_step(messages, max_searches)
@@ -415,28 +476,36 @@ class ScenarioPipeline:
             # Keep only Claude's written output in the history (no raw search results).
             messages.append({"role": "assistant", "content": text})
             result.steps.append(StepResult(number, title, text, n_searches))
-            logger.info(f"Step {number} done ({title}), {n_searches} searches")
+            logger.info(
+                f"Step {number} done ({title}), {n_searches} searches, "
+                f"question cost so far ${self.cost_usd:.3f}"
+            )
 
+        result.cost_usd = self.cost_usd
         return result
 
     async def _run_step(self, messages: list[dict], max_searches: int) -> tuple[str, int]:
         """Run one step. Returns (text, number of web searches)."""
+        st = self.settings
         kwargs: dict = dict(
-            model=CLAUDE_MODEL,
+            model=st.model,
             messages=messages,
-            max_tokens=CLAUDE_MAX_TOKENS,
+            max_tokens=st.max_tokens,
         )
         extra_body: dict = {}
         if self._use_reasoning:
-            extra_body["reasoning"] = {"effort": CLAUDE_EFFORT}
+            extra_body["reasoning"] = {"effort": st.effort}
+        if st.prompt_caching:
+            # Automatic caching: OpenRouter puts the breakpoint on the last cacheable block.
+            extra_body["cache_control"] = {"type": "ephemeral"}
         if max_searches > 0:
             # Server-side tool: OpenRouter runs the search loop inside this one request.
             kwargs["tools"] = [
                 {
                     "type": "openrouter:web_search",
                     "parameters": {
-                        "engine": WEB_SEARCH_ENGINE,
-                        "max_results": WEB_SEARCH_MAX_RESULTS,
+                        "engine": st.search_engine,
+                        "max_results": st.search_max_results,
                         "max_uses": max_searches,
                     },
                 }
@@ -445,6 +514,7 @@ class ScenarioPipeline:
             kwargs["extra_body"] = extra_body
 
         response = await self.client.chat.completions.create(**kwargs)
+        self.cost_usd += _response_cost(response)
         choice = response.choices[0]
         text = choice.message.content or ""
         if choice.finish_reason == "length":
@@ -461,6 +531,26 @@ class ScenarioPipeline:
             text += "\n\nSources cited by web search:\n" + "\n".join(f"- {u}" for u in urls)
 
         return text, _count_searches(response)
+
+
+def _usage_field(usage, name: str):
+    val = getattr(usage, name, None)
+    if val is None:
+        val = (getattr(usage, "model_extra", None) or {}).get(name)
+    return val
+
+
+def _response_cost(response) -> float:
+    """OpenRouter returns the USD cost of each call in usage.cost."""
+    usage = getattr(response, "usage", None)
+    if usage is None:
+        logger.warning("No usage in response; cannot track cost")
+        return 0.0
+    cost = _usage_field(usage, "cost")
+    if cost is None:
+        logger.warning("No usage.cost in response; cost cap may not work")
+        return 0.0
+    return float(cost)
 
 
 def _count_searches(response) -> int:
@@ -558,4 +648,4 @@ def run_sync(coro):
 
 
 if __name__ == "__main__":
-    print(json.dumps({"model": CLAUDE_MODEL, "effort": CLAUDE_EFFORT, "search_engine": WEB_SEARCH_ENGINE}))
+    print(json.dumps({"full": PipelineSettings.from_env().__dict__, "test": PipelineSettings.cheap_test().__dict__}))

@@ -1,6 +1,7 @@
 import argparse
 import asyncio
 import logging
+import os
 from datetime import datetime, timezone
 from typing import Literal
 
@@ -44,6 +45,7 @@ from integrations.keenable_searcher import KeenableSearcher
 from scenario_pipeline import (
     CLAUDE_MODEL,
     PipelineResult,
+    PipelineSettings,
     ScenarioPipeline,
     build_question_dossier,
 )
@@ -131,6 +133,8 @@ class FallTemplateBot2026(ForecastBot):
         1  # Set this to whatever works for your search-provider/ai-model rate limits
     )
     _concurrency_limiter = asyncio.Semaphore(_max_concurrent_questions)
+    # Full-strength pipeline by default; the test mode swaps in PipelineSettings.cheap_test().
+    pipeline_settings: PipelineSettings = PipelineSettings.from_env()
     _structure_output_validation_samples = 1  # one Claude call to parse the final answer
 
     ##################################### RESEARCH #####################################
@@ -157,14 +161,17 @@ class FallTemplateBot2026(ForecastBot):
             extra.append(f"Conditional question note: {disclaimer}")
         dossier = build_question_dossier(question, extra)
         async with self._concurrency_limiter:
-            result = await ScenarioPipeline().run(
+            result = await ScenarioPipeline(self.pipeline_settings).run(
                 dossier=dossier,
                 positive_outcome=positive_outcome,
                 scenario_label_instruction=scenario_label_instruction,
                 consolidation_instruction=consolidation_instruction,
                 final_format_instruction=final_format_instruction,
             )
-        logger.info(f"Pipeline finished for URL {question.page_url}")
+        logger.info(
+            f"Pipeline finished for URL {question.page_url}, "
+            f"OpenRouter cost ${result.cost_usd:.2f}"
+        )
         return result
 
     @staticmethod
@@ -718,14 +725,28 @@ if __name__ == "__main__":
             )
         )
     elif run_mode == "test_questions":
-        # The bot-testing-area tournament contains all question types and is
-        # the recommended target for smoke-testing your bot.
+        # Cheap smoke test: forecast only BOT_TEST_NUM_QUESTIONS question(s) (default 1,
+        # a yes/no question if one is open) from the bot-testing-area tournament, with the
+        # scaled-down pipeline settings (PipelineSettings.cheap_test, capped at ~$0.80).
         # https://www.metaculus.com/tournament/bot-testing-area/
         template_bot.skip_previously_forecasted_questions = False
-        forecast_reports = asyncio.run(
-            template_bot.forecast_on_tournament(
-                "bot-testing-area", return_exceptions=True
+        template_bot.pipeline_settings = PipelineSettings.cheap_test()
+        num_test_questions = int(os.getenv("BOT_TEST_NUM_QUESTIONS", "1"))
+        test_questions = client.get_all_open_questions_from_tournament("bot-testing-area")
+        # Prefer yes/no questions not yet forecast by this bot account.
+        test_questions.sort(
+            key=lambda q: (
+                not isinstance(q, BinaryQuestion),
+                bool(getattr(q, "already_forecasted", False)),
             )
+        )
+        test_questions = test_questions[:num_test_questions]
+        logger.info(
+            f"Test mode: forecasting {len(test_questions)} question(s): "
+            f"{[q.page_url for q in test_questions]}"
+        )
+        forecast_reports = asyncio.run(
+            template_bot.forecast_questions(test_questions, return_exceptions=True)
         )
 
     template_bot.log_report_summary(forecast_reports)
